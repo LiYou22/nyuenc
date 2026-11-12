@@ -6,10 +6,26 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#define CHUNK_SIZE 4096
+#define MAX_FILES 100
+
 struct encoded {
   char *data;
   size_t len;
 };
+
+struct task {
+  const char* data;
+  size_t len;
+  struct encoded enc;
+};
+
+struct task task_queue[(1 << 30) / CHUNK_SIZE + MAX_FILES];
+int task_cnt = 0;
+
+const char* map_addr[MAX_FILES];
+size_t map_size[MAX_FILES];
+int map_cnt = 0;
 
 struct encoded run_length_encoding(const char *str, size_t len) {
   if (len == 0)
@@ -58,25 +74,40 @@ void merge_encoded(const struct encoded *prev, struct encoded *curr) {
 
   // 2. Merge -> end of prev & start of curr
   if (prev->data[prev->len - 2] == curr->data[0]) {
-    curr->data[1] =
-        (char)((unsigned char)prev->data[prev->len - 1] + (unsigned char)curr->data[1]);
+    curr->data[1] = (char)((unsigned char)prev->data[prev->len - 1] +
+                           (unsigned char)curr->data[1]);
   } else {
     fwrite(prev->data + prev->len - 2, 1, 2, stdout);
   }
 }
 
 int main(int argc, char *argv[]) {
-
   struct encoded prev = {NULL, 0};
+  int jobs = 0;
+
+  // Capture the optional flag -> number of jobs
+  int opt;
+  while ((opt = getopt(argc, argv, "j:")) != -1) {
+    switch (opt) {
+    case 'j':
+      jobs = atoi(optarg);
+      break;
+    default:
+      fprintf(stderr, "Unidentified flags\n");
+      exit(EXIT_FAILURE);
+    }
+  }
+
+  (void) jobs;
 
   // Iterate over files
-  for (int i = 1; i < argc; ++i) {
+  for (int i = optind; i < argc; ++i) {
     // 1. Open the file
     const char *path = argv[i];
     int fd = open(path, O_RDONLY);
     if (fd == -1) {
-        perror("File open failed");
-        exit(EXIT_FAILURE);
+      perror("File open failed");
+      exit(EXIT_FAILURE);
     }
 
     // 2. Get the file size in bytes
@@ -97,31 +128,41 @@ int main(int argc, char *argv[]) {
       perror("File mmap failed!");
       exit(EXIT_FAILURE);
     }
+    map_addr[map_cnt] = data;
+    map_size[map_cnt] = size;
+    ++map_cnt;
 
     // 4. Close the file descriptor
     close(fd);
 
-    // 5. Run length encoding to encode the file
-    struct encoded curr = run_length_encoding(data, size);
-    if (curr.data == NULL) {
+    // 5. Split the files into chunks and put them into the task queues
+    for (size_t offset = 0; offset < size; offset += CHUNK_SIZE) {
+        size_t task_len = size - offset < CHUNK_SIZE ? size - offset : CHUNK_SIZE;
+        task_queue[task_cnt] = (struct task) {.data= data + offset, .len = task_len};
+        ++task_cnt;
+    }
+  }
+
+  // Merge the head of current encoded with the tail of previous encoded
+  for (int i = 0; i < task_cnt; ++i) {
+    task_queue[i].enc = run_length_encoding(task_queue[i].data, task_queue[i].len);
+    if (task_queue[i].enc.data == NULL) {
         perror("Malloc failed!");
         exit(EXIT_FAILURE);
     }
-
-    // 6. Unmap
-    munmap((void*) data, size);
-
-    // 7. Merge the head of current encoded with the tail of previous encoded if
-    // equal
-    merge_encoded(&prev, &curr);
-
-    // 8. Update
+    merge_encoded(&prev, &task_queue[i].enc);
     free(prev.data);
-    prev = curr;
+    prev = task_queue[i].enc;
   }
 
-  // Write out the content of last block to stdout
-  fwrite(prev.data, 1, prev.len, stdout);
+  // Tail case
+  if (prev.len > 0) fwrite(prev.data, 1, prev.len, stdout);
   free(prev.data);
+
+  // Unmap the data
+  for (int i = 0; i < map_cnt; ++i) {
+    munmap((void*) map_addr[i], map_size[i]);
+  }
+
   return 0;
 }
