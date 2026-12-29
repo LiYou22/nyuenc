@@ -87,6 +87,13 @@ void merge_encoded(const struct encoded *prev, struct encoded *curr) {
   }
 }
 
+/* Idea: two producer-consumer relationships
+ *  1. Worker threads wait for the next task to be submitted. The main thread
+ *     is the producer and the worker threads are the consumers.
+ *  2. After a worker thread finishes encoding, it marks the task as done and
+ *     wakes up the main thread.
+ */
+
 pthread_mutex_t task_lock =
     PTHREAD_MUTEX_INITIALIZER; // Protect task_nxt、task_cnt、submit_done
 pthread_cond_t task_available =
@@ -97,7 +104,7 @@ pthread_cond_t task_done =
     PTHREAD_COND_INITIALIZER; // Main thread waits for tasks to be completed
 
 void *worker(void *arg) {
-  (void) arg;
+  (void)arg;
 
   while (1) {
     int task_idx;
@@ -108,16 +115,16 @@ void *worker(void *arg) {
     }
     // No more jobs submission
     if (task_nxt == task_cnt) {
-        pthread_mutex_unlock(&task_lock);
-        break;
+      pthread_mutex_unlock(&task_lock);
+      break;
     }
     // New task submitted
     task_idx = task_nxt;
     ++task_nxt;
     pthread_mutex_unlock(&task_lock);
 
-    tasks[task_idx].enc = run_length_encoding(tasks[task_idx].data,
-                                                   tasks[task_idx].len);
+    tasks[task_idx].enc =
+        run_length_encoding(tasks[task_idx].data, tasks[task_idx].len);
 
     pthread_mutex_lock(&done_lock);
     tasks[task_idx].done = true;
@@ -189,8 +196,7 @@ int main(int argc, char *argv[]) {
     // 5. Split the files into chunks and put them into the task queues
     for (size_t offset = 0; offset < size; offset += CHUNK_SIZE) {
       size_t task_len = size - offset < CHUNK_SIZE ? size - offset : CHUNK_SIZE;
-      tasks[task_cnt] =
-          (struct task){.data = data + offset, .len = task_len};
+      tasks[task_cnt] = (struct task){.data = data + offset, .len = task_len};
 
       pthread_mutex_lock(&task_lock);
       ++task_cnt;
@@ -208,8 +214,8 @@ int main(int argc, char *argv[]) {
   // Merge the head of current encoded with the tail of previous encoded
   for (int i = 0; i < task_cnt; ++i) {
     pthread_mutex_lock(&done_lock);
-    while(!tasks[i].done)
-        pthread_cond_wait(&task_done, &done_lock);
+    while (!tasks[i].done)
+      pthread_cond_wait(&task_done, &done_lock);
     pthread_mutex_unlock(&done_lock);
 
     merge_encoded(&prev, &tasks[i].enc);
